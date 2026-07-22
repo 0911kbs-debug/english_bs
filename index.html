@@ -135,6 +135,20 @@
   }
   .empty-msg{ text-align:center; color:var(--ink-soft); font-size:13px; padding:30px 10px; line-height:1.6; }
 
+  .live-sec{ margin-top:14px; }
+  .live-sec .live-head{
+    display:flex; align-items:center; gap:6px; font-size:11.5px; color:var(--ink-soft);
+    font-family:'Space Mono', monospace; margin-bottom:8px;
+  }
+  .live-sec .live-head .pulse{
+    width:7px; height:7px; border-radius:50%; background:var(--mint);
+    animation: pulse 1.2s infinite ease-in-out;
+  }
+  @keyframes pulse{ 0%,100%{opacity:1;} 50%{opacity:0.3;} }
+  .live-tag{ background:var(--yellow-soft); color:#8a6d00; }
+  [data-theme="dark"] .live-tag{ color:var(--yellow); }
+  .live-error{ text-align:center; color:var(--ink-soft); font-size:12.5px; padding:14px; }
+
   /* ---------- Grade chips ---------- */
   .chip-row{ display:flex; gap:8px; margin-bottom:16px; flex-wrap:wrap; }
   .chip{
@@ -311,6 +325,7 @@
         <input id="searchInput" type="text" placeholder="예: school, 학교...">
       </div>
       <div id="searchResults"></div>
+      <div id="liveResults"></div>
     </section>
 
     <!-- 학년별 -->
@@ -517,7 +532,15 @@ function calcStreak(){
 function addPoints(n){ state.points += n; saveState(); renderStats(); }
 
 /* ===================== 발음 ===================== */
-function speak(word){
+function speak(word, audioUrl){
+  if(audioUrl){
+    const a = new Audio(audioUrl);
+    a.play().catch(()=> speakTTS(word));
+    return;
+  }
+  speakTTS(word);
+}
+function speakTTS(word){
   if(!('speechSynthesis' in window)){ toast("이 브라우저는 음성 재생을 지원하지 않아요"); return; }
   const u = new SpeechSynthesisUtterance(word);
   u.lang = 'en-US';
@@ -578,7 +601,7 @@ function openSheet(item){
 }
 document.getElementById('sheetClose').addEventListener('click', ()=> overlay.classList.remove('show'));
 overlay.addEventListener('click', (e)=>{ if(e.target===overlay) overlay.classList.remove('show'); });
-document.getElementById('sheetSound').addEventListener('click', ()=> speak(currentWord.w));
+document.getElementById('sheetSound').addEventListener('click', ()=> speak(currentWord.w, currentWord.audio));
 document.getElementById('sheetSave').addEventListener('click', ()=>{
   const idx = state.saved.findIndex(x=>x.w===currentWord.w);
   if(idx>=0){
@@ -612,24 +635,102 @@ function renderSearch(){
     return;
   }
   const results = VOCAB.filter(v => v.w.toLowerCase().includes(q.toLowerCase()) || v.k.includes(q));
+  const isEnglishWord = /^[a-zA-Z][a-zA-Z\s'-]*$/.test(q) && q.length>=2;
   if(results.length===0){
-    box.innerHTML = '<div class="empty-msg">"'+q+'"에 대한 결과가 없어요 😢</div>';
+    box.innerHTML = isEnglishWord ? '' : '<div class="empty-msg">"'+q+'"에 대한 결과가 없어요 😢</div>';
+  }else{
+    results.forEach(item=>{
+      const row = document.createElement('div');
+      row.className = 'word-row';
+      row.innerHTML = `
+        <div class="left">
+          <div class="en">${highlight(item.w,q)}</div>
+          <div class="ko">${highlight(item.k,q)}</div>
+        </div>
+        <div class="tag">중${item.grade}</div>`;
+      row.addEventListener('click', ()=> openSheet(item));
+      box.appendChild(row);
+    });
+  }
+}
+searchInput.addEventListener('input', ()=>{
+  renderSearch();
+  clearTimeout(liveTimer);
+  const q = searchInput.value.trim();
+  const liveBox = document.getElementById('liveResults');
+  if(!q){ liveBox.innerHTML=''; return; }
+  const isEnglishWord = /^[a-zA-Z][a-zA-Z\s'-]*$/.test(q) && q.length>=2;
+  const alreadyLocal = VOCAB.some(v=>v.w.toLowerCase()===q.toLowerCase());
+  if(!isEnglishWord || alreadyLocal){ liveBox.innerHTML=''; return; }
+  liveBox.innerHTML = `<div class="live-sec"><div class="live-head"><span class="pulse"></span>실시간 사전에서 "${q}" 찾는 중...</div></div>`;
+  liveTimer = setTimeout(()=> runLiveSearch(q), 550);
+});
+let liveTimer;
+async function runLiveSearch(q){
+  const liveBox = document.getElementById('liveResults');
+  const item = await fetchLiveWord(q);
+  if(searchInput.value.trim() !== q) return; // 그 사이 입력이 바뀌면 무시
+  if(!item){
+    liveBox.innerHTML = '<div class="live-sec"><div class="live-error">인터넷 연결을 확인하거나 철자를 다시 확인해주세요 🌐</div></div>';
     return;
   }
-  results.forEach(item=>{
-    const row = document.createElement('div');
-    row.className = 'word-row';
-    row.innerHTML = `
-      <div class="left">
-        <div class="en">${highlight(item.w,q)}</div>
-        <div class="ko">${highlight(item.k,q)}</div>
-      </div>
-      <div class="tag">중${item.grade}</div>`;
-    row.addEventListener('click', ()=> openSheet(item));
-    box.appendChild(row);
-  });
+  liveBox.innerHTML = '<div class="live-sec"><div class="live-head">🌐 실시간 사전 검색 결과</div></div>';
+  const sec = liveBox.querySelector('.live-sec');
+  const row = document.createElement('div');
+  row.className = 'word-row';
+  row.innerHTML = `
+    <div class="left">
+      <div class="en">${item.w}</div>
+      <div class="ko">${item.k}</div>
+    </div>
+    <div class="tag live-tag">실시간</div>`;
+  row.addEventListener('click', ()=> openSheet(item));
+  sec.appendChild(row);
 }
-searchInput.addEventListener('input', renderSearch);
+
+async function fetchLiveWord(word){
+  try{
+    const [dictRes, transRes] = await Promise.all([
+      fetch(`https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(word)}`)
+        .then(r=> r.ok ? r.json() : null).catch(()=>null),
+      fetch(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(word)}&langpair=en|ko`)
+        .then(r=> r.ok ? r.json() : null).catch(()=>null)
+    ]);
+    let ko = transRes && transRes.responseData && transRes.responseData.translatedText
+      ? transRes.responseData.translatedText : null;
+    let ex = '', audio = null;
+    if(dictRes && dictRes[0]){
+      const entry = dictRes[0];
+      outer:
+      for(const m of (entry.meanings||[])){
+        for(const d of (m.definitions||[])){
+          if(d.example){ ex = d.example; break outer; }
+        }
+      }
+      const ph = (entry.phonetics||[]).find(p=>p.audio);
+      if(ph && ph.audio){ audio = ph.audio.startsWith('//') ? 'https:'+ph.audio : ph.audio; }
+      if(!ko){
+        const firstDef = entry.meanings?.[0]?.definitions?.[0]?.definition;
+        if(firstDef) ko = firstDef;
+      }
+    }
+    if(!ko) return null; // 뜻을 전혀 찾지 못하면 결과 없음 처리
+    let exk = '';
+    if(ex){
+      try{
+        const exTrans = await fetch(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(ex)}&langpair=en|ko`).then(r=>r.json());
+        exk = exTrans?.responseData?.translatedText || '';
+      }catch(e){}
+    }else{
+      ex = `Let's learn the word "${word}".`;
+    }
+    if(!exk) exk = '예문 번역을 불러오지 못했어요';
+    return { w: word, k: ko, ex, exk, grade:null, topic:'실시간 검색', audio };
+  }catch(e){
+    return null;
+  }
+}
+
 renderSearch();
 
 /* ===================== 학년별 ===================== */
@@ -684,7 +785,7 @@ function renderBook(){
         <div class="en">${item.w}</div>
         <div class="ko">${item.k}</div>
       </div>
-      <div class="tag">중${item.grade}</div>`;
+      <div class="tag${item.grade?'':' live-tag'}">${item.grade?'중'+item.grade:'실시간'}</div>`;
     row.addEventListener('click', ()=> openSheet(item));
     box.appendChild(row);
   });
@@ -743,7 +844,7 @@ function renderFlash(pool){
     </div>`;
   const card = document.getElementById('flashCard');
   card.addEventListener('click', ()=> card.classList.toggle('flipped'));
-  document.getElementById('flashSound').addEventListener('click', (e)=>{ e.stopPropagation(); speak(item.w); });
+  document.getElementById('flashSound').addEventListener('click', (e)=>{ e.stopPropagation(); speak(item.w, item.audio); });
   document.getElementById('flashPrev').addEventListener('click', ()=>{ flashIdx = (flashIdx-1+pool.length)%pool.length; renderFlash(pool); });
   document.getElementById('flashNext').addEventListener('click', ()=>{ flashIdx = (flashIdx+1)%pool.length; markToday(); renderFlash(pool); });
 }
